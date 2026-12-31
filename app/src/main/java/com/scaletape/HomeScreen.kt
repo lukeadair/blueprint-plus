@@ -19,10 +19,12 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -190,7 +192,10 @@ fun HomeScreen(store: JobStore, onStore: (JobStore) -> Unit, onOpen: (String) ->
                     Modifier.align(Alignment.Center).padding(32.dp),
                     style = MaterialTheme.typography.bodyLarge,
                 )
-                else -> LazyColumn(state = listState, contentPadding = PaddingValues(bottom = 88.dp)) { // clear the FAB
+                else -> LazyColumn(
+                    Modifier.align(Alignment.TopCenter).widthIn(max = 840.dp).fillMaxWidth(), // readable rows on a tablet
+                    state = listState, contentPadding = PaddingValues(bottom = 88.dp), // clear the FAB
+                ) {
                     itemsIndexed(list, key = { _, job -> job.id }) { i, job ->
                         val surface = MaterialTheme.colorScheme.surface
                         val rowColor = if (i % 2 == 0) surface

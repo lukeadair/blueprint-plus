@@ -5,7 +5,7 @@
 <h1 align="center">Blueprint+</h1>
 
 <p align="center">
-  <strong>Cabinet takeoffs from a PDF plan, on your phone.</strong><br />
+  <strong>Cabinet takeoffs from a PDF plan, on your phone or tablet.</strong><br />
   Set the scale, tap two points per run, and get linear footage by room.
 </p>
 
@@ -29,6 +29,8 @@ footage per room and for the whole job. Everything stays on the phone.
 ## Features
 
 - **Precise points.** Tap to open a magnifier with crosshairs, then drag the handle to place each point.
+- **Pen support.** On a tablet with a pen, hover to see the target and the live length, tap to place each point, and tap the last point again to finish.
+- **Tablet layout.** The run list sits in a side panel beside the plan. Hide it for a full-width plan.
 - **Multi-point runs.** Chain points into one run around corners. Drag a run's points to adjust it later.
 - **Scale from the plan.** The drawing scale is read from the PDF when it's printed there, and you confirm it once.
 - **Calibrate.** For plans printed "fit to page", measure a known dimension. It snaps to a standard architectural scale when it's close.
@@ -43,7 +45,7 @@ footage per room and for the whole job. Everything stays on the phone.
 
 
 Download the APK from the [latest release](../../releases/latest) and open it on an Android
-8.0+ phone (allow installs from your browser or file manager when asked).
+8.0+ phone or tablet (allow installs from your browser or file manager when asked).
 
 ## Build
 

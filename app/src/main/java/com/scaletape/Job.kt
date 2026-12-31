@@ -59,6 +59,19 @@ data class Run(
     }
 }
 
+/** What lifting the pen does while measuring. */
+enum class PenTap { ADD, FINISH, IGNORE }
+
+/**
+ * Lifting the pen at [p] with [chain] placed so far. Within [gap] of the last point it finishes a run of 2+ points;
+ * with one point (or while calibrating, which ends itself at two) it does nothing, so a double tap can't add a duplicate.
+ */
+fun penTap(chain: List<Offset>, p: Offset, gap: Float, calibrating: Boolean): PenTap {
+    val last = chain.lastOrNull() ?: return PenTap.ADD
+    return if ((p - last).getDistance() >= gap) PenTap.ADD
+    else if (chain.size >= 2 && !calibrating) PenTap.FINISH else PenTap.IGNORE
+}
+
 data class Job(
     val id: String,
     val name: String,
