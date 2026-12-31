@@ -1292,18 +1292,9 @@ private fun PlanCanvas(
         val p = c * zoom + pan // the point, on screen; the loupe is centered on it
         val geo = Geometry(p, density.density)
         val r = geo.loupeR
-        // Under a pen, or a finger dragging a node, the loupe floats above the point (below it when the pen is near the top).
-        val lc = when {
-            cursor != null -> p
-            pen != null && p.y < 3.2f * r + 4.dp.toPx() -> Offset(p.x.coerceIn(r, maxOf(r, size.width - r)), p.y + 2.2f * r)
-            else -> Offset(p.x.coerceIn(r, maxOf(r, size.width - r)), (p.y - 2.2f * r).coerceAtLeast(r + 4.dp.toPx()))
-        }
-        if (pen != null) {
-            crosshair(p, 16.dp.toPx(), pointColor)
-            chain.lastOrNull()?.takeIf { canFinish && (pen - it).getDistance() * zoom < PEN_GAP.toPx() }?.let {
-                drawCircle(END_GRABBER_COLOR, PEN_GAP.toPx(), it * zoom + pan, style = Stroke(3.dp.toPx()))
-            }
-        }
+        // Dragging a node, the finger is on the point, so the loupe floats above it instead.
+        val lc = if (target != null) p
+        else Offset(p.x.coerceIn(r, maxOf(r, size.width - r)), (p.y - 2.2f * r).coerceAtLeast(r + 4.dp.toPx()))
 
         // Loupe: what's directly under it, magnified, with crosshairs on the point.
         val m = (zoom * LOUPE_MAG).coerceAtMost(maxOf(zoom, 12f))
@@ -1311,6 +1302,10 @@ private fun PlanCanvas(
             drawRect(Color.White)
             withTransform({ translate(lc.x - c.x * m, lc.y - c.y * m); scale(m, m, Offset.Zero) }) { plan(1 / m) }
             crosshair(lc, r, pointColor)
+            // Inside the loupe, which covers the last point by the time a pen tap would finish the run.
+            if (pen != null && canFinish) chain.last().takeIf { (pen - it).getDistance() * zoom < PEN_GAP.toPx() }?.let {
+                drawCircle(END_GRABBER_COLOR, PEN_GAP.toPx() * m / zoom, lc + (it - pen) * m, style = Stroke(3.dp.toPx()))
+            }
         }
         drawCircle(outline, r, lc, style = Stroke(2.dp.toPx()))
         if (pen != null) liveLength(pen)?.let { text -> // on the loupe's lower rim, on white so it reads over the plan
