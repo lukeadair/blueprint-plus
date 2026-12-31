@@ -1,6 +1,21 @@
 package com.scaletape
 
 import android.annotation.SuppressLint
+import android.content.Context
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.changedToDown
+import androidx.compose.ui.input.pointer.changedToUp
 import android.content.Intent
 import android.widget.Toast
 import android.graphics.Bitmap
@@ -132,6 +147,7 @@ private val pdfThread = Dispatchers.IO.limitedParallelism(1)
 
 private const val MAX_SIDE_PX = 4096f // caps bitmap memory (~64 MB) for big sheets
 private const val LOUPE_MAG = 2.5f // loupe magnification relative to the current zoom
+private val PEN_GAP = 12.dp // a pen tap this close to the last point finishes the run
 private val RUN_COLOR = Color(0xFFD32F2F) // fixed, not themed: drawn over white paper
 private val CALIB_COLOR = Color(0xFF1565C0)
 private val SELECTED_COLOR = Color(0xFFFF6F00)
@@ -162,6 +178,12 @@ fun JobScreen(store: JobStore, initial: Job, onBack: () -> Unit) {
     // Each Set appends `cursor` to `chain`; Done turns a chain of 2+ points into one run (calibrating finishes at 2).
     var cursor by remember { mutableStateOf<Offset?>(null) }
     var chain by remember { mutableStateOf<List<Offset>>(emptyList()) }
+    // Where the pen is (view pixels) while it hovers over or touches the plan, else null. Read it only in draw or in
+    // small composables: it changes on every hover event.
+    var penAt by remember { mutableStateOf<Offset?>(null) }
+    var penDown by remember { mutableStateOf(false) }
+    var touches by remember { mutableIntStateOf(0) } // fingers on the plan
+    fun penPoint() = penAt?.let { (it - pan) / zoom } // on the page
     var calibrating by remember { mutableStateOf(false) }
     var calibLine by remember { mutableStateOf<Run?>(null) }
     var confirmClear by remember { mutableStateOf(false) }
@@ -362,17 +384,30 @@ fun JobScreen(store: JobStore, initial: Job, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     // A point must sit a little away from the last one, so tapping Set twice can't add a duplicate node.
     val minMovePx = with(LocalDensity.current) { 8.dp.toPx() }
+    val penGapPx = with(LocalDensity.current) { PEN_GAP.toPx() }
     fun movedEnough(c: Offset) = chain.lastOrNull()?.let { (c - it).getDistance() * zoom >= minMovePx } ?: true
-    fun setPoint() {
-        val c = cursor?.takeIf { movedEnough(it) } ?: return
-        chain = chain + c // magnifier stays open for the next point
+    fun addPoint(c: Offset) {
+        chain = chain + c
         if (calibrating && chain.size == 2) { calibLine = Run(page, chain[0], chain[1], ppi); calibrating = false; chain = emptyList(); cursor = null }
+    }
+    fun setPoint() {
+        addPoint(cursor?.takeIf { movedEnough(it) } ?: return) // magnifier stays open for the next point
     }
     fun finishChain() {
         if (chain.size < 2) return
         val run = Run(page, chain[0], chain[1], ppi, extra = chain.drop(2))
         update(true) { it.copy(runs = it.runs + run).reassignRooms() }; scope.launch { refreshRooms(onlyNew = true) }
         chain = emptyList(); cursor = null
+    }
+
+    /** The length of the chain with [end] as its next point; null when there's nothing to show. */
+    fun liveLength(end: Offset?): String? {
+        if (chain.isEmpty() || end == null || calibrating) return null
+        val r = parseScale(job.scale) ?: return null
+        // Under the pen at the last point a tap finishes, so show what would be saved.
+        val pts = if (cursor == null && penTap(chain, end, penGapPx / zoom, calibrating) != PenTap.ADD) chain else chain + end
+        if (pts.size < 2) return null
+        return pts.let { formatFeetInches(Run(page, it[0], it[1], ppi, extra = it.drop(2)).inches(r)) }
     }
 
     fun commitNode(base: Run) {
@@ -408,7 +443,16 @@ fun JobScreen(store: JobStore, initial: Job, onBack: () -> Unit) {
     var headerHeight by remember { mutableStateOf(0.dp) } // measured, so the peek shows exactly the header
     val navBar = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     // Pulled all the way up, the sheet stops below the title bar instead of sliding under the status bar.
-    val screenHeight = with(localDensity) { LocalWindowInfo.current.containerSize.height.toDp() }
+    val windowSize = LocalWindowInfo.current.containerSize
+    val screenHeight = with(localDensity) { windowSize.height.toDp() }
+    // Tablet: the sheet's content sits in a side panel. The height check keeps a phone on its side on the sheet.
+    val wide = with(localDensity) { windowSize.width.toDp() } >= 840.dp && screenHeight >= 600.dp
+    val prefs = remember { context.getSharedPreferences("job", Context.MODE_PRIVATE) }
+    var panelOpen by remember { mutableStateOf(prefs.getBoolean("panel", true)) }
+    // Bigger targets on a tablet.
+    val iconButton = if (wide) Modifier.size(56.dp) else Modifier
+    val iconSize = Modifier.size(if (wide) 28.dp else 24.dp)
+    val button = if (wide) Modifier.height(56.dp) else Modifier
     val statusBar = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val topBar = statusBar + 64.dp
     val listMaxHeight = (screenHeight - topBar - headerHeight).coerceAtLeast(0.dp)
@@ -421,196 +465,179 @@ fun JobScreen(store: JobStore, initial: Job, onBack: () -> Unit) {
         }
     }
     val sheetExpanded = sheet.bottomSheetState.currentValue == SheetValue.Expanded
-    BackHandler(enabled = sheetExpanded) { scope.launch { sheet.bottomSheetState.partialExpand() } }
+    BackHandler(enabled = !wide && sheetExpanded) { scope.launch { sheet.bottomSheetState.partialExpand() } }
 
-    BottomSheetScaffold(
-        scaffoldState = sheet,
-        sheetPeekHeight = headerHeight,
-        sheetShape = RoundedCornerShape(topStart = corner, topEnd = corner),
-        sheetDragHandle = null, // drawn inside the measured header instead
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(job.name, maxLines = 1)
-                        Text(
-                            "Scale: ${job.scale}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (ratio == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+    // The pieces of the screen, shared by the phone layout (bottom sheet) and the tablet one (side panel).
+    val topBarContent = @Composable {
+        TopAppBar(
+            title = {
+                Column {
+                    Text(job.name, maxLines = 1)
+                    Text(
+                        "Scale: ${job.scale}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (ratio == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            navigationIcon = {
+                IconButton(onClick = onBack, iconButton) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", iconSize) }
+            },
+            actions = {
+                if (pageCount > 1) {
+                    IconButton(onClick = { update { it.copy(page = page - 1) } }, iconButton, enabled = page > 0) {
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Previous page", iconSize)
                     }
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
-                },
-                actions = {
-                    if (pageCount > 1) {
-                        IconButton(onClick = { update { it.copy(page = page - 1) } }, enabled = page > 0) {
-                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Previous page")
-                        }
-                        Text("${page + 1}/$pageCount", style = MaterialTheme.typography.labelLarge)
-                        IconButton(onClick = { update { it.copy(page = page + 1) } }, enabled = page < pageCount - 1) {
-                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Next page")
-                        }
+                    Text("${page + 1}/$pageCount", style = MaterialTheme.typography.labelLarge)
+                    IconButton(onClick = { update { it.copy(page = page + 1) } }, iconButton, enabled = page < pageCount - 1) {
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Next page", iconSize)
                     }
-                    IconButton(onClick = { editing = true }) { Icon(Icons.Default.Settings, "Job config") }
-                },
-            )
-        },
-        sheetContent = {
-            // Header includes the gesture-bar inset so, collapsed, the run list stays hidden below it.
-            Column(Modifier.onSizeChanged { headerHeight = with(localDensity) { it.height.toDp() } }.padding(bottom = navBar)) {
-                // Same pill as BottomSheetDefaults.DragHandle, minus its 22dp padding above and below.
-                Box(
-                    Modifier.align(Alignment.CenterHorizontally).padding(top = 10.dp, bottom = 2.dp)
-                        .size(32.dp, 4.dp)
-                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f), CircleShape),
+                }
+                if (wide) IconButton(onClick = { panelOpen = !panelOpen; prefs.edit().putBoolean("panel", panelOpen).apply() }, iconButton) {
+                    Icon(painterResource(R.drawable.ic_side_panel), if (panelOpen) "Hide run list" else "Show run list", iconSize)
+                }
+                IconButton(onClick = { editing = true }, iconButton) { Icon(Icons.Default.Settings, "Job config", iconSize) }
+            },
+        )
+    }
+    val header = @Composable {
+        Row(Modifier.fillMaxWidth().height(if (wide) 72.dp else 64.dp), verticalAlignment = Alignment.CenterVertically) {
+            val c = cursor
+            if (c != null || chain.isNotEmpty()) {
+                TextButton(onClick = { cursor = null; chain = emptyList() }, button) { Text("Cancel") }
+                LiveText(Modifier.weight(1f).padding(horizontal = 4.dp)) {
+                    liveLength(cursor ?: penPoint()) ?: if (cursor == null) "Next point" else ""
+                }
+                if (c == null) IconButton(onClick = { chain = chain.dropLast(1) }, iconButton) { // a pen tap places a point at once
+                    Icon(painterResource(R.drawable.ic_undo), "Undo point", iconSize)
+                } else Button(onClick = { setPoint() }, button, enabled = movedEnough(c), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Set point") }
+                if (!calibrating) Button(onClick = { finishChain() }, Modifier.padding(start = 6.dp, end = 8.dp).then(button), enabled = chain.size >= 2, contentPadding = PaddingValues(horizontal = if (wide) 20.dp else 12.dp)) { Text("Done") }
+            } else if (editRooms) {
+                val idx = editIdx
+                val name = draft?.name
+                if (idx == null) Button(
+                    onClick = { redetecting = true }, Modifier.padding(start = 8.dp).then(button), enabled = bitmap != null,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.tertiary,
+                        contentColor = MaterialTheme.colorScheme.onTertiary,
+                    ),
+                ) { Text("Redetect") }
+                else Button(
+                    onClick = { deletingRoom = name },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                    modifier = Modifier.padding(start = 8.dp).then(button),
+                ) { Text("Delete") }
+                Text(
+                    name ?: "",
+                    Modifier.weight(1f)
+                        .then(if (name != null) Modifier.clickable { renamingRoom = name } else Modifier)
+                        .padding(horizontal = 8.dp, vertical = 12.dp),
+                    style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
                 )
-                Row(Modifier.fillMaxWidth().height(64.dp), verticalAlignment = Alignment.CenterVertically) {
-                    val c = cursor
-                    if (c != null || chain.isNotEmpty()) {
-                        TextButton(onClick = { cursor = null; chain = emptyList() }) { Text("Cancel") }
-                        val live = if (chain.isNotEmpty() && c != null && ratio != null && !calibrating)
-                            (chain + c).let { formatFeetInches(Run(page, it[0], it[1], ppi, extra = it.drop(2)).inches(ratio)) } else null
-                        Text(
-                            when {
-                                live != null -> live
-                                c == null -> "Tap the plan to continue"
-                                else -> ""
-                            },
-                            Modifier.weight(1f).padding(horizontal = 4.dp),
-                            style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            textAlign = TextAlign.Center,
-                        )
-                        Button(onClick = { setPoint() }, enabled = c != null && movedEnough(c), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Set point") }
-                        if (!calibrating) Button(onClick = { finishChain() }, Modifier.padding(start = 6.dp, end = 8.dp), enabled = chain.size >= 2, contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Done") }
-                    } else if (editRooms) {
-                        val idx = editIdx
-                        val name = draft?.name
-                        if (idx == null) Button(
-                            onClick = { redetecting = true }, Modifier.padding(start = 8.dp), enabled = bitmap != null,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.tertiary,
-                                contentColor = MaterialTheme.colorScheme.onTertiary,
-                            ),
-                        ) { Text("Redetect") }
-                        else Button(
-                            onClick = { deletingRoom = name },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.error,
-                                contentColor = MaterialTheme.colorScheme.onError,
-                            ),
-                            modifier = Modifier.padding(start = 8.dp),
-                        ) { Text("Delete") }
-                        Text(
-                            name ?: "",
-                            Modifier.weight(1f)
-                                .then(if (name != null) Modifier.clickable { renamingRoom = name } else Modifier)
-                                .padding(horizontal = 8.dp, vertical = 12.dp),
-                            style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            textAlign = TextAlign.Center,
-                        )
-                        Button(
-                            onClick = { if (idx != null) { editIdx = null; draft = null } else editRooms = false },
-                            Modifier.padding(end = 8.dp),
-                        ) { Text("Done") }
-                    } else if (selected != null) {
-                        val sel = selected!!
-                        Button(
-                            onClick = { update(true) { it.copy(runs = it.runs - sel) }; selected = null },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.error,
-                                contentColor = MaterialTheme.colorScheme.onError,
-                            ),
-                            modifier = Modifier.padding(start = 8.dp),
-                        ) { Text("Delete") }
-                        Text(
-                            listOfNotNull(sel.room?.ifEmpty { null }, ratio?.let { formatFeetInches((shownSelected ?: sel).inches(it)) })
-                                .joinToString(" · ").ifEmpty { "Selected run" },
-                            Modifier.weight(1f).padding(horizontal = 8.dp),
-                            style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            textAlign = TextAlign.Center,
-                        )
-                        Button(onClick = { selected = null }, Modifier.padding(end = 8.dp)) { Text("Done") }
-                    } else {
-                        // Equal-width sides keep the total centered.
-                        Box(Modifier.width(104.dp).padding(start = 8.dp)) {
-                            IconButton(onClick = {
-                                editRooms = true; editIdx = null; draft = null
-                                cursor = null; chain = emptyList(); calibrating = false; selected = null
-                            }) { Icon(painterResource(R.drawable.ic_format_shapes), "Edit room borders") }
+                Button(
+                    onClick = { if (idx != null) { editIdx = null; draft = null } else editRooms = false },
+                    Modifier.padding(end = 8.dp).then(button),
+                ) { Text("Done") }
+            } else if (selected != null) {
+                val sel = selected!!
+                Button(
+                    onClick = { update(true) { it.copy(runs = it.runs - sel) }; selected = null },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                    modifier = Modifier.padding(start = 8.dp).then(button),
+                ) { Text("Delete") }
+                Text(
+                    listOfNotNull(sel.room?.ifEmpty { null }, ratio?.let { formatFeetInches((shownSelected ?: sel).inches(it)) })
+                        .joinToString(" · ").ifEmpty { "Selected run" },
+                    Modifier.weight(1f).padding(horizontal = 8.dp),
+                    style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                )
+                Button(onClick = { selected = null }, Modifier.padding(end = 8.dp).then(button)) { Text("Done") }
+            } else {
+                // Equal-width sides keep the total centered.
+                Box(Modifier.width(if (wide) 120.dp else 104.dp).padding(start = 8.dp)) {
+                    IconButton(onClick = {
+                        editRooms = true; editIdx = null; draft = null
+                        cursor = null; chain = emptyList(); calibrating = false; selected = null
+                    }, iconButton) { Icon(painterResource(R.drawable.ic_format_shapes), "Edit room borders", iconSize) }
+                }
+                Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        if (total == null) "Fix the scale" else "%.2f LF".format(total / 12),
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                    Text(
+                        if (calibrating) "Tap the start of a known dimension"
+                        else "${job.runs.size} runs" + (total?.let { " · ${formatFeetInches(it)}" } ?: ""),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Row(Modifier.width(if (wide) 120.dp else 104.dp).padding(end = 8.dp), horizontalArrangement = Arrangement.End) {
+                    if (calibrating) TextButton(onClick = { calibrating = false }, button) { Text("Cancel") }
+                    else {
+                        IconButton(onClick = { restore(undoStack, redoStack) }, iconButton, enabled = undoStack.isNotEmpty()) {
+                            Icon(painterResource(R.drawable.ic_undo), "Undo", iconSize)
                         }
-                        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                if (total == null) "Fix the scale" else "%.2f LF".format(total / 12),
-                                style = MaterialTheme.typography.titleLarge,
-                            )
-                            Text(
-                                if (calibrating) "Tap the start of a known dimension"
-                                else "${job.runs.size} runs" + (total?.let { " · ${formatFeetInches(it)}" } ?: ""),
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                        Row(Modifier.width(104.dp).padding(end = 8.dp), horizontalArrangement = Arrangement.End) {
-                            if (calibrating) TextButton(onClick = { calibrating = false }) { Text("Cancel") }
-                            else {
-                                IconButton(onClick = { restore(undoStack, redoStack) }, enabled = undoStack.isNotEmpty()) {
-                                    Icon(painterResource(R.drawable.ic_undo), "Undo")
-                                }
-                                IconButton(onClick = { restore(redoStack, undoStack) }, enabled = redoStack.isNotEmpty()) {
-                                    Icon(painterResource(R.drawable.ic_redo), "Redo")
-                                }
-                            }
+                        IconButton(onClick = { restore(redoStack, undoStack) }, iconButton, enabled = redoStack.isNotEmpty()) {
+                            Icon(painterResource(R.drawable.ic_redo), "Redo", iconSize)
                         }
                     }
                 }
             }
-            HorizontalDivider()
-            // Pull the sheet up to see every run, grouped by room; delete or drag them between rooms here.
-            RunList(
-                runs = job.runs, ratio = ratio, showPages = pageCount > 1, selected = selected, bottomPadding = navBar,
-                modifier = Modifier.heightIn(max = listMaxHeight),
-                extraRooms = (job.rooms + job.boundaries.map { it.name }).distinct(),
-                onAddRoom = { addingRoom = true },
-                onRenameRoom = { renamingRoom = it },
-                roomColors = job.roomColors,
-                onTap = { i ->
-                    // Highlight it on the plan (switching page if needed) and drop the sheet to show it.
-                    val r = job.runs[i]
-                    cursor = null; chain = emptyList(); calibrating = false
-                    selected = r
-                    if (r.page != page) update { it.copy(page = r.page) }
-                    else if (viewSize.width > 0) { // same page: center it, zooming in until it spans ~40% of the view
-                        val len = (r.b - r.a).getDistance()
-                        if (len > 0f) zoom = maxOf(zoom, minOf(20f, viewSize.width * 0.4f / len))
-                        val mid = (r.a + r.b) / 2f
-                        pan = Offset(viewSize.width / 2f, viewSize.height / 2f) - mid * zoom
+        }
+    }
+    val runList = @Composable { modifier: Modifier ->
+        RunList(
+            runs = job.runs, ratio = ratio, showPages = pageCount > 1, selected = selected, bottomPadding = navBar,
+            modifier = modifier,
+            extraRooms = (job.rooms + job.boundaries.map { it.name }).distinct(),
+            onAddRoom = { addingRoom = true },
+            onRenameRoom = { renamingRoom = it },
+            roomColors = job.roomColors,
+            onTap = { i ->
+                // Highlight it on the plan (switching page if needed) and drop the sheet to show it.
+                val r = job.runs[i]
+                cursor = null; chain = emptyList(); calibrating = false
+                selected = r
+                if (r.page != page) update { it.copy(page = r.page) }
+                else if (viewSize.width > 0) { // same page: center it, zooming in until it spans ~40% of the view
+                    val len = (r.b - r.a).getDistance()
+                    if (len > 0f) zoom = maxOf(zoom, minOf(20f, viewSize.width * 0.4f / len))
+                    val mid = (r.a + r.b) / 2f
+                    pan = Offset(viewSize.width / 2f, viewSize.height / 2f) - mid * zoom
+                }
+                if (!wide) scope.launch { sheet.bottomSheetState.partialExpand() }
+            },
+            onDelete = { i ->
+                if (selected == job.runs[i]) selected = null
+                update(true) { it.copy(runs = it.runs.filterIndexed { j, _ -> j != i }) }
+            },
+            onMove = { i, room ->
+                val old = job.runs.getOrNull(i)
+                if (old != null && (old.room.orEmpty() != room || !old.roomManual)) {
+                    val moved = old.copy(room = room, roomManual = true)
+                    if (selected == old) selected = moved
+                    // Keep the room it left in the list even if that was its last run (Unassigned excepted).
+                    val from = old.room.orEmpty()
+                    update(true) {
+                        it.copy(
+                            runs = it.runs.mapIndexed { j, r -> if (j == i) moved else r },
+                            rooms = if (from.isEmpty() || from in it.rooms) it.rooms else it.rooms + from,
+                        )
                     }
-                    scope.launch { sheet.bottomSheetState.partialExpand() }
-                },
-                onDelete = { i ->
-                    if (selected == job.runs[i]) selected = null
-                    update(true) { it.copy(runs = it.runs.filterIndexed { j, _ -> j != i }) }
-                },
-                onMove = { i, room ->
-                    val old = job.runs.getOrNull(i)
-                    if (old != null && (old.room.orEmpty() != room || !old.roomManual)) {
-                        val moved = old.copy(room = room, roomManual = true)
-                        if (selected == old) selected = moved
-                        // Keep the room it left in the list even if that was its last run (Unassigned excepted).
-                        val from = old.room.orEmpty()
-                        update(true) {
-                            it.copy(
-                                runs = it.runs.mapIndexed { j, r -> if (j == i) moved else r },
-                                rooms = if (from.isEmpty() || from in it.rooms) it.rooms else it.rooms + from,
-                            )
-                        }
-                    }
-                },
-            )
-        },
-    ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding)) { // padding already keeps the plan above the peeking sheet
+                }
+            },
+        )
+    }
+    val planPane = @Composable { modifier: Modifier ->
+        Column(modifier) {
             message?.let { Text(it, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error) }
 
             Box(
@@ -619,6 +646,8 @@ fun JobScreen(store: JobStore, initial: Job, onBack: () -> Unit) {
                     .onSizeChanged { viewSize = it }
                     .pointerInput(Unit) {
                         detectTransformGestures { centroid, panBy, zoomBy, _ ->
+                            // A resting palm mustn't move the plan. Two fingers may (where Android delivers touches while a pen hovers).
+                            if (penDown || (penAt != null && touches < 2)) return@detectTransformGestures
                             val newZoom = (zoom * zoomBy).coerceIn(0.05f, 20f)
                             pan = centroid - (centroid - pan) * (newZoom / zoom) + panBy
                             zoom = newZoom
@@ -626,7 +655,7 @@ fun JobScreen(store: JobStore, initial: Job, onBack: () -> Unit) {
                     }
                     .pointerInput(page) {
                         detectTapGestures { tap ->
-                            if (bitmap == null) return@detectTapGestures
+                            if (bitmap == null || penAt != null) return@detectTapGestures // penAt: a palm, not a finger
                             val p = (tap - pan) / zoom
                             if (editRooms) { // taps pick a room to edit instead of measuring
                                 val pt = p / (ppi / 72f)
@@ -653,6 +682,41 @@ fun JobScreen(store: JobStore, initial: Job, onBack: () -> Unit) {
                             }
                             cursor = p
                         }
+                    }
+                    // The pen measures directly: hover shows the target, lifting adds the point. Last, so it sees events
+                    // before the finger gestures above, and consumes the pen's. While editing borders it acts as a finger.
+                    .pointerInput(page, editRooms) {
+                        penAt = null; penDown = false
+                        awaitPointerEventScope {
+                            while (true) {
+                                val e = awaitPointerEvent()
+                                val c = e.changes.firstOrNull { it.type == PointerType.Stylus }
+                                if (c == null) { touches = e.changes.count { it.pressed }; continue }
+                                if (editRooms || bitmap == null) continue
+                                if (penDown) {
+                                    if (c.pressed) penAt = c.position
+                                    else {
+                                        val inside = c.position.x in 0f..size.width.toFloat() && c.position.y in 0f..size.height.toFloat()
+                                        val p = (c.position - pan) / zoom
+                                        if (c.changedToUp() && inside) when (penTap(chain, p, penGapPx / zoom, calibrating)) { // not on a cancelled touch
+                                            PenTap.ADD -> addPoint(p)
+                                            PenTap.FINISH -> finishChain()
+                                            PenTap.IGNORE -> {}
+                                        }
+                                        penAt = null; penDown = false // hover events bring the target back
+                                    }
+                                    c.consume()
+                                } else if (c.changedToDown()) {
+                                    penDown = true; penAt = c.position; cursor = null; selected = null
+                                    c.consume()
+                                } else {
+                                    // Pressed or lifting here: it's on a run's point handle. Only a hover shows the target, or a
+                                    // pen that can't hover would leave it behind.
+                                    val hover = !c.pressed && (e.type == PointerEventType.Enter || e.type == PointerEventType.Move)
+                                    penAt = if (hover) c.position else null
+                                }
+                            }
+                        }
                     },
             ) {
                 val bmp = bitmap
@@ -663,7 +727,7 @@ fun JobScreen(store: JobStore, initial: Job, onBack: () -> Unit) {
                         image = remember(bmp) { bmp.asImageBitmap() },
                         runs = job.runs.filter { it.page == page }.map { if (it == selected) shownSelected!! else it },
                         ratio = ratio, zoom = zoom, pan = pan,
-                        cursor = cursor, nodeLoupe = nodeLoupe, chain = chain, calibLine = calibLine, selected = shownSelected,
+                        cursor = cursor, nodeLoupe = nodeLoupe, penPoint = ::penPoint, liveLength = ::liveLength, canFinish = chain.size >= 2 && !calibrating, chain = chain, calibLine = calibLine, selected = shownSelected,
                         pointColor = if (calibrating) CALIB_COLOR else RUN_COLOR,
                         rooms = job.boundaries.mapIndexed { i, b -> if (i == editIdx && draft != null) draft!! else pushed[i] ?: b }.filter { it.page == page },
                         activeRoom = draft, editRooms = editRooms, pxPerPt = ppi / 72f, roomColors = job.roomColors,
@@ -796,6 +860,53 @@ fun JobScreen(store: JobStore, initial: Job, onBack: () -> Unit) {
                 ) { Icon(Icons.Default.Add, "Add room") }
             }
         }
+    }
+
+    if (wide) Scaffold(topBar = topBarContent) { padding ->
+        Row(
+            Modifier.fillMaxSize().padding(top = padding.calculateTopPadding())
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
+        ) {
+            Column(Modifier.weight(1f)) {
+                planPane(Modifier.weight(1f))
+                // Panel hidden: the total and the measuring buttons move to a bar under the plan.
+                if (!panelOpen) Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                    Box(Modifier.padding(bottom = navBar), contentAlignment = Alignment.Center) {
+                        Box(Modifier.widthIn(max = 600.dp)) { header() }
+                    }
+                }
+            }
+            if (panelOpen) Surface(Modifier.width(360.dp).fillMaxHeight(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                Column {
+                    header()
+                    HorizontalDivider()
+                    runList(Modifier.weight(1f))
+                }
+            }
+        }
+    } else BottomSheetScaffold(
+        scaffoldState = sheet,
+        sheetPeekHeight = headerHeight,
+        sheetShape = RoundedCornerShape(topStart = corner, topEnd = corner),
+        sheetDragHandle = null, // drawn inside the measured header instead
+        topBar = topBarContent,
+        sheetContent = {
+            // Header includes the gesture-bar inset so, collapsed, the run list stays hidden below it.
+            Column(Modifier.onSizeChanged { headerHeight = with(localDensity) { it.height.toDp() } }.padding(bottom = navBar)) {
+                // Same pill as BottomSheetDefaults.DragHandle, minus its 22dp padding above and below.
+                Box(
+                    Modifier.align(Alignment.CenterHorizontally).padding(top = 10.dp, bottom = 2.dp)
+                        .size(32.dp, 4.dp)
+                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f), CircleShape),
+                )
+                header()
+            }
+            HorizontalDivider()
+            // Pull the sheet up to see every run, grouped by room; delete or drag them between rooms here.
+            runList(Modifier.heightIn(max = listMaxHeight))
+        },
+    ) { padding ->
+        planPane(Modifier.fillMaxSize().padding(padding)) // padding already keeps the plan above the peeking sheet
     }
 
     calibLine?.let { line ->
@@ -1062,6 +1173,15 @@ internal val ROOM_PALETTE = ROOM_COLORS.map { it and 0xFFFFFF } + listOf(0x3949A
 internal fun roomColor(name: String, custom: Map<String, Long>) =
     Color(custom[name]?.let { 0xFF000000 or it } ?: ROOM_COLORS[(name.hashCode() and Int.MAX_VALUE) % ROOM_COLORS.size])
 
+/** The length being measured. Its own composable, so a hovering pen recomposes only this text. */
+@Composable
+private fun LiveText(modifier: Modifier, text: () -> String) {
+    Text(
+        text(), modifier, style = MaterialTheme.typography.titleMedium,
+        maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center,
+    )
+}
+
 /** The loupe sits directly over the point; the grabber hangs off its bottom rim. */
 private class Geometry(p: Offset, density: Float) {
     val loupeR = 64 * density
@@ -1078,6 +1198,9 @@ private fun PlanCanvas(
     pan: Offset,
     cursor: Offset?,
     nodeLoupe: Offset?, // a run's node being dragged: the loupe floats above it
+    penPoint: () -> Offset?, // the pen's target on the page; read only while drawing, so hovering doesn't recompose
+    liveLength: (Offset?) -> String?,
+    canFinish: Boolean, // a pen tap on the last point would finish the run
     chain: List<Offset>,
     calibLine: Run?,
     selected: Run?,
@@ -1107,6 +1230,8 @@ private fun PlanCanvas(
     }
 
     Canvas(Modifier.fillMaxSize()) {
+        val pen = if (cursor == null) penPoint() else null
+        val target = cursor ?: pen
         /** Draws the page and its marks in page-pixel space; [px] is one screen pixel in that space. */
         fun DrawScope.plan(px: Float) {
             drawImage(image)
@@ -1132,7 +1257,7 @@ private fun PlanCanvas(
             calibLine?.let { drawLine(CALIB_COLOR, it.a, it.b, 3.dp.toPx() * px) }
             chain.zipWithNext().forEach { (p, q) -> drawLine(pointColor, p, q, 2.dp.toPx() * px) }
             chain.forEach { drawCircle(pointColor, 4.dp.toPx() * px, it) }
-            chain.lastOrNull()?.let { a -> cursor?.let { drawLine(pointColor, a, it, 2.dp.toPx() * px, pathEffect = dash) } }
+            chain.lastOrNull()?.let { a -> target?.let { drawLine(pointColor, a, it, 2.dp.toPx() * px, pathEffect = dash) } }
         }
 
         fun DrawScope.crosshair(at: Offset, arm: Float, color: Color) {
@@ -1163,12 +1288,22 @@ private fun PlanCanvas(
             }
         }
 
-        val c = cursor ?: nodeLoupe ?: return@Canvas
+        val c = target ?: nodeLoupe ?: return@Canvas
         val p = c * zoom + pan // the point, on screen; the loupe is centered on it
         val geo = Geometry(p, density.density)
         val r = geo.loupeR
-        // Dragging a node, the finger is on the point, so the loupe floats above it instead.
-        val lc = if (cursor != null) p else Offset(p.x.coerceIn(r, size.width - r), (p.y - 2.2f * r).coerceAtLeast(r + 4.dp.toPx()))
+        // Under a pen, or a finger dragging a node, the loupe floats above the point (below it when the pen is near the top).
+        val lc = when {
+            cursor != null -> p
+            pen != null && p.y < 3.2f * r + 4.dp.toPx() -> Offset(p.x.coerceIn(r, maxOf(r, size.width - r)), p.y + 2.2f * r)
+            else -> Offset(p.x.coerceIn(r, maxOf(r, size.width - r)), (p.y - 2.2f * r).coerceAtLeast(r + 4.dp.toPx()))
+        }
+        if (pen != null) {
+            crosshair(p, 16.dp.toPx(), pointColor)
+            chain.lastOrNull()?.takeIf { canFinish && (pen - it).getDistance() * zoom < PEN_GAP.toPx() }?.let {
+                drawCircle(END_GRABBER_COLOR, PEN_GAP.toPx(), it * zoom + pan, style = Stroke(3.dp.toPx()))
+            }
+        }
 
         // Loupe: what's directly under it, magnified, with crosshairs on the point.
         val m = (zoom * LOUPE_MAG).coerceAtMost(maxOf(zoom, 12f))
@@ -1178,6 +1313,12 @@ private fun PlanCanvas(
             crosshair(lc, r, pointColor)
         }
         drawCircle(outline, r, lc, style = Stroke(2.dp.toPx()))
+        if (pen != null) liveLength(pen)?.let { text -> // on the loupe's lower rim, on white so it reads over the plan
+            val w = labelPaint.measureText(text) / 2 + 8.dp.toPx()
+            val y = lc.y + r
+            drawRoundRect(Color.White, Offset(lc.x - w, y - 12.dp.toPx()), Size(2 * w, 24.dp.toPx()), CornerRadius(12.dp.toPx()))
+            drawContext.canvas.nativeCanvas.drawText(text, lc.x - labelPaint.measureText(text) / 2, y + 5.dp.toPx(), labelPaint)
+        }
         if (cursor == null) return@Canvas
 
         // Grabber: a drag handle (three bars) attached to the loupe, so the finger never covers the point.

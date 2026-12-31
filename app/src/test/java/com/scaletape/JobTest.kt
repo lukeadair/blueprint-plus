@@ -13,6 +13,19 @@ class JobTest {
         assertEquals(job, jobFromJson(job.toJson()))
     }
 
+    @Test fun penTapAddsThenFinishesOnTheLastPoint() {
+        val a = Offset(0f, 0f); val b = Offset(100f, 0f)
+        fun tap(chain: List<Offset>, p: Offset, calibrating: Boolean = false) = penTap(chain, p, gap = 12f, calibrating)
+        assertEquals(PenTap.ADD, tap(emptyList(), a))
+        assertEquals(PenTap.IGNORE, tap(listOf(a), Offset(5f, 5f))) // double tap on the first point
+        assertEquals(PenTap.ADD, tap(listOf(a), b))
+        assertEquals(PenTap.FINISH, tap(listOf(a, b), Offset(105f, 5f)))
+        assertEquals(PenTap.ADD, tap(listOf(a, b), a)) // back to the first point closes the shape, it doesn't finish
+        assertEquals(PenTap.ADD, tap(listOf(a, b), Offset(112f, 0f))) // exactly the gap away
+        assertEquals(PenTap.IGNORE, tap(listOf(a), a, calibrating = true))
+        assertEquals(PenTap.ADD, tap(listOf(a), b, calibrating = true))
+    }
+
     @Test fun distanceToRun() {
         assertEquals(10f, run.distanceTo(Offset(82f, 30f)), 1e-4f) // beside the middle
         assertEquals(10f, run.distanceTo(Offset(0f, 20f)), 1e-4f) // past the start: to the endpoint, not the line

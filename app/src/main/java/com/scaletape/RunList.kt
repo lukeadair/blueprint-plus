@@ -130,8 +130,8 @@ fun RunList(
                             Box(Modifier.padding(end = 12.dp).size(10.dp).background(color, CircleShape))
                             // weight(fill = false): a long name wraps instead of squeezing the pencil out.
                             Text(room.ifEmpty { "Unassigned" }, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium)
-                            if (room.isNotEmpty()) IconButton(onClick = { onRenameRoom(room) }, Modifier.size(36.dp)) {
-                                Icon(Icons.Default.Edit, "Rename room $room", Modifier.size(18.dp))
+                            if (room.isNotEmpty()) IconButton(onClick = { onRenameRoom(room) }, Modifier.size(48.dp)) {
+                                Icon(Icons.Default.Edit, "Rename room $room", Modifier.size(20.dp))
                             }
                         }
                     },
@@ -177,7 +177,7 @@ fun RunList(
                                     },
                                     onDragCancel = { dragging = null; hover = null; dragY = 0f },
                                 )
-                            }.padding(4.dp),
+                            }.padding(12.dp), // 48dp target
                         )
                     },
                     headlineContent = { Text(ratio?.let { formatFeetInches(r.inches(it)) } ?: "Scale not set") },
